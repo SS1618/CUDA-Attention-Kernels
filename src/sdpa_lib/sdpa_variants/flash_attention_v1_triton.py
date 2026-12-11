@@ -33,52 +33,40 @@ def flash_attention_v1_triton_kernel(Q_ptr, K_ptr, V_ptr, O_ptr,
     Tr = (SEQ_LEN + BLOCK_R - 1) // BLOCK_R
     Tc = (SEQ_LEN + BLOCK_C - 1) // BLOCK_C
 
-    k_block_ptr = tl.make_block_ptr(
-        base=K_ptr + (batch_id * HEAD_SIZE * SEQ_LEN * HEAD_DIM) + (head_id * SEQ_LEN * HEAD_DIM),
-        shape=(HEAD_DIM, SEQ_LEN),
-        strides=(1, HEAD_DIM),
-        offsets=(0, 0),
-        block_shape=(HEAD_DIM, BLOCK_C),
-        order=(0, 1) #transposing
+    k_desc = tl.make_tensor_descriptor(
+         base=K_ptr + (batch_id * HEAD_SIZE * SEQ_LEN * HEAD_DIM) + (head_id * SEQ_LEN * HEAD_DIM),
+         shape=(SEQ_LEN, HEAD_DIM),
+         strides=(HEAD_DIM, 1),
+         block_shape=(BLOCK_C, HEAD_DIM)
     )
-    v_block_ptr = tl.make_block_ptr(
-        base=V_ptr + (batch_id * HEAD_SIZE * SEQ_LEN * HEAD_DIM) + (head_id * SEQ_LEN * HEAD_DIM),
-        shape=(SEQ_LEN, HEAD_DIM),
-        strides=(HEAD_DIM, 1),
-        offsets=(0, 0),
-        block_shape=(BLOCK_C, HEAD_DIM),
-        order=(1, 0)
+    v_desc = tl.make_tensor_descriptor(
+         base=V_ptr + (batch_id * HEAD_SIZE * SEQ_LEN * HEAD_DIM) + (head_id * SEQ_LEN * HEAD_DIM),
+         shape=(SEQ_LEN, HEAD_DIM),
+         strides=(HEAD_DIM, 1),
+         block_shape=(BLOCK_C, HEAD_DIM)
     )
-    
+    q_desc = tl.make_tensor_descriptor(
+         base=Q_ptr + (batch_id * HEAD_SIZE * SEQ_LEN * HEAD_DIM) + (head_id * SEQ_LEN * HEAD_DIM),
+         shape=(SEQ_LEN, HEAD_DIM),
+         strides=(HEAD_DIM, 1),
+         block_shape=(BLOCK_R, HEAD_DIM)
+    )
+
+    o_base_ptr = O_ptr + (batch_id * HEAD_SIZE * SEQ_LEN * HEAD_DIM) + (head_id * SEQ_LEN * HEAD_DIM)
     summaxes_offsets = (batch_id * HEAD_SIZE * SEQ_LEN) + (head_id * SEQ_LEN) + tl.arange(0, BLOCK_R);
 
     for j in tl.range(0, Tc):
-        K_j = tl.load(k_block_ptr, boundary_check=(1,))
-        V_j = tl.load(v_block_ptr, boundary_check=(0,))
-        q_block_ptr = tl.make_block_ptr(
-            base=Q_ptr + (batch_id * HEAD_SIZE * SEQ_LEN * HEAD_DIM) + (head_id * SEQ_LEN * HEAD_DIM),
-            shape=(SEQ_LEN, HEAD_DIM),
-            strides=(HEAD_DIM, 1),
-            offsets=(0, 0),
-            block_shape=(BLOCK_R, HEAD_DIM),
-            order=(1, 0)
-        )
-        o_block_ptr = tl.make_block_ptr(
-            base=O_ptr + (batch_id * HEAD_SIZE * SEQ_LEN * HEAD_DIM) + (head_id * SEQ_LEN * HEAD_DIM),
-            shape=(SEQ_LEN, HEAD_DIM),
-            strides=(HEAD_DIM, 1),
-            offsets=(0, 0),
-            block_shape=(BLOCK_R, HEAD_DIM),
-            order=(1, 0)
-        )
+        K_j = tl.load([k_desc, j * BLOCK_C])
+        V_j = tl.load([v_desc, j * BLOCK_C])
+    
         for i in tl.range(0, Tr):
-            Q_i = tl.load(q_block_ptr, boundary_check=(0,))
-            O_i = tl.load(o_block_ptr, boundary_check=(0,))
+            Q_i = tl.load([q_desc, i * BLOCK_R])
+            O_i = tl.load(o_base_ptr, (i * BLOCK_R))
             flat_mask = (i * BLOCK_R) + summaxes_offsets < (batch_id * HEAD_SIZE * SEQ_LEN) + (head_id * SEQ_LEN) + SEQ_LEN
             Sum_i = tl.load(Sum_ptr + (i * BLOCK_R) + summaxes_offsets, mask=flat_mask, other=0.0)
             Maxes_i = tl.load(Maxes_ptr + (i * BLOCK_R) + summaxes_offsets, mask = flat_mask, other=-float('inf'))
 
-            S_ij = tl.dot(Q_i, K_j, input_precision="ieee") * (1/ (HEAD_DIM ** 0.5))
+            S_ij = tl.dot(Q_i, K_j.T, input_precision="ieee") * (1/ (HEAD_DIM ** 0.5))
 
             local_col_idx = (j * BLOCK_C) + tl.arange(0, BLOCK_C)
             col_mask = local_col_idx < SEQ_LEN
@@ -93,16 +81,11 @@ def flash_attention_v1_triton_kernel(Q_ptr, K_ptr, V_ptr, O_ptr,
             l_i_new = tl.exp(Maxes_i - m_i_new) * Sum_i + tl.exp(m_ij - m_i_new) * l_ij
             O_i_new = tl.where(l_i_new > 0.0, 1.0 / l_i_new, 0.0)[:, None] * ((Sum_i[:, None] * tl.exp(Maxes_i - m_i_new)[:, None] * O_i) + (tl.exp(m_ij - m_i_new)[:, None] * tl.dot(P_ij, V_j)))
 
-            tl.store(o_block_ptr, O_i_new, boundary_check=(0,))
+            tl.store(O_i, O_i_new)
             tl.store(Sum_ptr + (i * BLOCK_R) + summaxes_offsets, l_i_new, mask = flat_mask)
             tl.store(Maxes_ptr + (i * BLOCK_R) + summaxes_offsets, m_i_new, mask = flat_mask)
-
-            q_block_ptr = tl.advance(q_block_ptr, (BLOCK_R, 0))
-            o_block_ptr = tl.advance(o_block_ptr, (BLOCK_R, 0))
-
-        k_block_ptr = tl.advance(k_block_ptr, (0, BLOCK_C))
-        v_block_ptr = tl.advance(v_block_ptr, (BLOCK_C, 0))
-
+        
+        tl.debug_barrier()
 
 def flash_attention_v1_triton(Q: torch.Tensor, K: torch.Tensor, V: torch.Tensor) -> torch.Tensor:
 
