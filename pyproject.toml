@@ -9,6 +9,7 @@ requires = [
     "wheel>=0.36.0",
     "torch>=2.0.0",
     "numpy",
+    "ninja",
 ]
 build-backend = "setuptools.build_meta"
 

@@ -22,13 +22,13 @@ class EfficientPytorchSDPA(BaseSDPA):
             return torch.nn.functional.scaled_dot_product_attention(Q, K, V)
 
 
-@register_variants("CUDA_pytorch_sdpa")
-class CUDAPytorchSDPA(BaseSDPA):
+@register_variants("CUDNN_pytorch_sdpa")
+class CUDNNPytorchSDPA(BaseSDPA):
     def __init__(self):
         super().__init__()
 
     def forward(self, Q, K, V):
-        with sdpa_kernel(SDPBackend.CUDA_ATTENTION):
+        with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
             return torch.nn.functional.scaled_dot_product_attention(Q, K, V)
 
 @register_variants("math_pytorch_sdpa")
