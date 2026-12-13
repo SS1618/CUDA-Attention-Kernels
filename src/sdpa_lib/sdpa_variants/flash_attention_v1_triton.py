@@ -52,24 +52,20 @@ def flash_attention_v1_triton_kernel(Q_ptr, K_ptr, V_ptr, O_ptr,
          block_shape=(BLOCK_R, HEAD_DIM)
     )
 
-    o_desc = tl.make_tensor_descriptor(
-         base=O_ptr + (batch_id * HEAD_SIZE * SEQ_LEN * HEAD_DIM) + (head_id * SEQ_LEN * HEAD_DIM),
-         shape=(SEQ_LEN, HEAD_DIM),
-         strides=(HEAD_DIM, 1),
-         block_shape=(BLOCK_R, HEAD_DIM)
-    )
     o_base_ptr = O_ptr + (batch_id * HEAD_SIZE * SEQ_LEN * HEAD_DIM) + (head_id * SEQ_LEN * HEAD_DIM)
 
     summaxes_offsets = (batch_id * HEAD_SIZE * SEQ_LEN) + (head_id * SEQ_LEN) + tl.arange(0, BLOCK_R);
 
-    for j in tl.range(0, Tc, BLOCK_C):
+    for j in tl.range(0, SEQ_LEN, BLOCK_C):
         K_j = tl.load_tensor_descriptor(k_desc, [j, 0])
         V_j = tl.load_tensor_descriptor(v_desc, [j, 0])
 
-        for i in tl.range(0, Tr, BLOCK_R):
+        for i in tl.range(0, SEQ_LEN, BLOCK_R):
             Q_i = tl.load_tensor_descriptor(q_desc, [i, 0])
-            
-            O_i = o_base_ptr + i + tl.arange(0, BLOCK_R)
+
+            O_i_sub = (i * HEAD_DIM) + tl.arange(0, BLOCK_R)[:, None] * HEAD_DIM + tl.arange(0, HEAD_DIM)[None, :]
+            o_mask = O_i_sub < SEQ_LEN * HEAD_DIM
+            O_i = tl.load(o_base_ptr + O_i_sub, mask=o_mask)
 
             flat_mask = i + summaxes_offsets < (batch_id * HEAD_SIZE * SEQ_LEN) + (head_id * SEQ_LEN) + SEQ_LEN
             Sum_i = tl.load(Sum_ptr + i + summaxes_offsets, mask=flat_mask, other=0.0)
@@ -90,7 +86,7 @@ def flash_attention_v1_triton_kernel(Q_ptr, K_ptr, V_ptr, O_ptr,
             l_i_new = tl.exp(Maxes_i - m_i_new) * Sum_i + tl.exp(m_ij - m_i_new) * l_ij
             O_i_new = tl.where(l_i_new > 0.0, 1.0 / l_i_new, 0.0)[:, None] * ((Sum_i[:, None] * tl.exp(Maxes_i - m_i_new)[:, None] * O_i) + (tl.exp(m_ij - m_i_new)[:, None] * tl.dot(P_ij.to(V_j.dtype), V_j)))
 
-            tl.store(O_i, O_i_new, mask=flat_mask[:, None])
+            tl.store(o_base_ptr + O_i_sub, O_i_new, mask=o_mask)
             tl.store(Sum_ptr + i + summaxes_offsets, l_i_new, mask = flat_mask)
             tl.store(Maxes_ptr + i + summaxes_offsets, m_i_new, mask = flat_mask)
         
