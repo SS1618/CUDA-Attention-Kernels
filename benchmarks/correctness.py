@@ -60,9 +60,82 @@ def check_with_compatibility_handler(query, key, value, candidate_a, candidate_b
     return result
 
 
+def print_readable_results(results, variant_name=None):
+    title = "SDPA correctness results"
+    if variant_name is not None:
+        title += f" - {variant_name}"
+    print(title)
+
+    for index, result in enumerate(results, start=1):
+        config = (
+            f"B={result['batch_size']}  H={result['num_heads']}  "
+            f"S={result['seq_len']}  D={result['head_dim']}  "
+            f"dtype={str(result['dtype']).replace('torch.', '')}"
+        )
+        print(f"\nTest {index}: {config}")
+
+        if "variant_a" in result and "variant_b" in result:
+            print(f"  Comparing: {result['variant_a']} vs {result['variant_b']}")
+
+        if result.get("correct") is not None:
+            print(f"  Result: {'PASS' if result['correct'] else 'FAIL'}")
+        else:
+            print(f"  Status: {result.get('status', 'unknown').upper()}")
+
+        for candidate in ("a", "b"):
+            max_error_key = f"max_err_{candidate}"
+            mismatch_key = f"mismatch_count_{candidate}"
+            if max_error_key not in result and mismatch_key not in result:
+                continue
+
+            metrics = []
+            if max_error_key in result:
+                metrics.append(f"max abs error: {result[max_error_key]:.6g}")
+            if mismatch_key in result:
+                count = result[mismatch_key]
+                total = result.get("element_count", 0)
+                percent = result.get(f"mismatch_percent_{candidate}", 0.0)
+                metrics.append(f"outside tolerance: {count:,}/{total:,} ({percent:.4f}%)")
+            print(f"  Candidate {candidate.upper()}: " + "; ".join(metrics))
+
+            nan_count = result.get(f"nan_mismatch_{candidate}")
+            inf_count = result.get(f"inf_mismatch_{candidate}")
+            if nan_count is not None or inf_count is not None:
+                print(
+                    f"    NaN mismatches: {nan_count or 0}; "
+                    f"Inf mismatches: {inf_count or 0}"
+                )
+
+        if result.get("error"):
+            print(f"  Error: {result['error']}")
+
+    passed = sum(result.get("correct") is True for result in results)
+    failed = sum(result.get("correct") is False for result in results)
+    unsupported = sum(result.get("status") == "unsupported" for result in results)
+    print(
+        f"\nSummary: {passed} passed, {failed} failed, "
+        f"{unsupported} unsupported ({len(results)} total)"
+    )
+
+
+def write_csv_results(results):
+    fieldnames = list(dict.fromkeys(key for result in results for key in result))
+    writer = csv.DictWriter(sys.stdout, fieldnames=fieldnames)
+    writer.writeheader()
+    for result in results:
+        row = dict(result)
+        row["dtype"] = str(row["dtype"]).replace("torch.", "")
+        writer.writerow(row)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Sweep correctness for a registered SDPA variant"
+    )
+    parser.add_argument(
+        "--csv",
+        action="store_true",
+        help="Print results as CSV instead of a readable report",
     )
     parser.add_argument(
         "variant_name",
@@ -175,13 +248,13 @@ def main():
             args.num_heads,
         )
 
-    fieldnames = list(dict.fromkeys(key for result in results for key in result))
-    writer = csv.DictWriter(sys.stdout, fieldnames=fieldnames)
-    writer.writeheader()
-    for result in results:
-        row = dict(result)
-        row["dtype"] = str(row["dtype"]).replace("torch.", "")
-        writer.writerow(row)
+    if args.csv:
+        write_csv_results(results)
+    else:
+        print_readable_results(
+            results,
+            variant_name=None if args.compare_all else args.variant_name,
+        )
 
 
 if __name__ == "__main__":

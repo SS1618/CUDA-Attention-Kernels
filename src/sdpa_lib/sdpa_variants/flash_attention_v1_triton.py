@@ -5,11 +5,11 @@ import triton
 import triton.language as tl
 
 configs = [
-    triton.Config({'BLOCK_R': 32, 'BLOCK_C': 32}, num_warps=4),
-    triton.Config({'BLOCK_R': 32, 'BLOCK_C': 64}, num_warps=4),
-    triton.Config({'BLOCK_R': 64, 'BLOCK_C': 64}, num_warps=4),
-    triton.Config({'BLOCK_R': 64, 'BLOCK_C': 128}, num_warps=8),
-    triton.Config({'BLOCK_R': 128, 'BLOCK_C': 128}, num_warps=8),
+    triton.Config({'BLOCK_R': 32, 'BLOCK_C': 32}, num_warps=4, num_stages=1),
+    triton.Config({'BLOCK_R': 32, 'BLOCK_C': 64}, num_warps=4, num_stages=1),
+    triton.Config({'BLOCK_R': 64, 'BLOCK_C': 64}, num_warps=4, num_stages=1),
+    triton.Config({'BLOCK_R': 64, 'BLOCK_C': 128}, num_warps=8, num_stages=1),
+    triton.Config({'BLOCK_R': 128, 'BLOCK_C': 128}, num_warps=8, num_stages=1),
 ]
 
 @register_variants("flash_attention_v1_triton")
@@ -23,6 +23,7 @@ class FlashAttentionV1Triton(BaseSDPA):
 @triton.autotune(
     configs=configs,
     key=['SEQ_LEN', 'HEAD_DIM'], # Retune when sequence length or head dim changes
+    restore_value=['O_ptr', 'Sum_ptr', 'Maxes_ptr'],
     )
 @triton.jit
 def flash_attention_v1_triton_kernel(Q_ptr, K_ptr, V_ptr, O_ptr, 
@@ -121,6 +122,11 @@ def flash_attention_v1_triton(Q: torch.Tensor, K: torch.Tensor, V: torch.Tensor)
     maxes = torch.full((batch_size, num_heads,seq_len), -torch.inf, dtype=torch.float32).cuda()
     grid = (batch_size, num_heads)
 
-    flash_attention_v1_triton_kernel[grid](Q, K, V, output, sums, maxes, SEQ_LEN = seq_len, HEAD_DIM = head_dim, HEAD_SIZE = num_heads, num_stages=1)
+    triton.set_allocator(
+        lambda size, alignment, stream: torch.empty(
+            (size,), dtype=torch.uint8, device=Q.device
+        )
+    )
+    flash_attention_v1_triton_kernel[grid](Q, K, V, output, sums, maxes, SEQ_LEN = seq_len, HEAD_DIM = head_dim, HEAD_SIZE = num_heads)
 
     return output
