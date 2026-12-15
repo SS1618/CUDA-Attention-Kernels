@@ -52,6 +52,7 @@ def flash_attention_v1_triton_kernel(Q_ptr, K_ptr, V_ptr, O_ptr,
          block_shape=(BLOCK_R, HEAD_DIM)
     )
 
+
     o_base_ptr = O_ptr + (batch_id * HEAD_SIZE * SEQ_LEN * HEAD_DIM) + (head_id * SEQ_LEN * HEAD_DIM)
 
     summaxes_offsets = (batch_id * HEAD_SIZE * SEQ_LEN) + (head_id * SEQ_LEN) + tl.arange(0, BLOCK_R);
@@ -71,7 +72,12 @@ def flash_attention_v1_triton_kernel(Q_ptr, K_ptr, V_ptr, O_ptr,
             Sum_i = tl.load(Sum_ptr + i + summaxes_offsets, mask=flat_mask, other=0.0)
             Maxes_i = tl.load(Maxes_ptr + i + summaxes_offsets, mask = flat_mask, other=-float('inf'))
 
-            S_ij = tl.dot(Q_i, K_j.T, input_precision="ieee") * (1/ (HEAD_DIM ** 0.5))
+            S_ij = tl.dot(
+                Q_i,
+                K_j.T,
+                out_dtype=tl.float32,
+                input_precision="ieee",
+            ) * (1 / (HEAD_DIM ** 0.5))
 
             local_col_idx = j + tl.arange(0, BLOCK_C)
             col_mask = local_col_idx < SEQ_LEN
@@ -84,9 +90,22 @@ def flash_attention_v1_triton_kernel(Q_ptr, K_ptr, V_ptr, O_ptr,
 
             m_i_new = tl.maximum(Maxes_i, m_ij)
             l_i_new = tl.exp(Maxes_i - m_i_new) * Sum_i + tl.exp(m_ij - m_i_new) * l_ij
-            O_i_new = tl.where(l_i_new > 0.0, 1.0 / l_i_new, 0.0)[:, None] * ((Sum_i[:, None] * tl.exp(Maxes_i - m_i_new)[:, None] * O_i) + (tl.exp(m_ij - m_i_new)[:, None] * tl.dot(P_ij.to(V_j.dtype), V_j)))
+            P_V = tl.dot(
+                P_ij.to(V_j.dtype),
+                V_j,
+                out_dtype=tl.float32,
+            )
+            O_i_new = (
+                tl.where(l_i_new > 0.0, 1.0 / l_i_new, 0.0)[:, None]
+                * (
+                    Sum_i[:, None]
+                    * tl.exp(Maxes_i - m_i_new)[:, None]
+                    * O_i
+                    + tl.exp(m_ij - m_i_new)[:, None] * P_V
+                )
+            )
 
-            tl.store(o_base_ptr + O_i_sub, O_i_new, mask=o_mask)
+            tl.store(o_base_ptr + O_i_sub, O_i_new.to(Q_i.dtype), mask=o_mask)
             tl.store(Sum_ptr + i + summaxes_offsets, l_i_new, mask = flat_mask)
             tl.store(Maxes_ptr + i + summaxes_offsets, m_i_new, mask = flat_mask)
         
@@ -98,8 +117,8 @@ def flash_attention_v1_triton(Q: torch.Tensor, K: torch.Tensor, V: torch.Tensor)
 
     batch_size, num_heads, seq_len, head_dim = Q.shape
     output = torch.zeros_like(Q)
-    sums = torch.zeros(batch_size, num_heads, seq_len).cuda()
-    maxes = torch.full((batch_size, num_heads,seq_len), -torch.inf).cuda()
+    sums = torch.zeros(batch_size, num_heads, seq_len, dtype=torch.float32).cuda()
+    maxes = torch.full((batch_size, num_heads,seq_len), -torch.inf, dtype=torch.float32).cuda()
     grid = (batch_size, num_heads)
 
     flash_attention_v1_triton_kernel[grid](Q, K, V, output, sums, maxes, SEQ_LEN = seq_len, HEAD_DIM = head_dim, HEAD_SIZE = num_heads, num_stages=1)
