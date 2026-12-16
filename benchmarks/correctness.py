@@ -149,6 +149,12 @@ def main():
         help="Compare every registered variant pair",
     )
     parser.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("VARIANT_A", "VARIANT_B"),
+        help="Compare two registered SDPA variants",
+    )
+    parser.add_argument(
         "--seq-lens",
         type=parse_int_values,
         default=parse_int_values("128,256,512,1024"),
@@ -183,6 +189,9 @@ def main():
 
     if args.num_heads <= 0:
         parser.error("--num-heads must be positive")
+
+    if args.compare_all and args.compare is not None:
+        parser.error("--compare cannot be used with --compare-all")
 
     if args.compare_all:
         if args.variant_name is not None:
@@ -227,9 +236,54 @@ def main():
                             )
                             results.append(result)
                         torch.cuda.empty_cache()
+    elif args.compare is not None:
+        if args.variant_name is not None:
+            parser.error("variant_name cannot be used with --compare")
+        unknown_names = [name for name in args.compare if name not in SDPA_REGISTRY]
+        if unknown_names:
+            parser.error(
+                "unknown variant name(s): " + ", ".join(unknown_names)
+            )
+
+        name_a, name_b = args.compare
+        candidate_a = create_sdpa_variant(name_a)
+        candidate_b = create_sdpa_variant(name_b)
+        results = []
+        for seq_len in args.seq_lens:
+            for batch_size in args.batch_sizes:
+                for head_dim in args.head_dims:
+                    for dtype in args.dtypes:
+                        query = torch.randn(
+                            batch_size,
+                            args.num_heads,
+                            seq_len,
+                            head_dim,
+                            dtype=dtype,
+                            device="cuda",
+                        )
+                        key = torch.randn_like(query)
+                        value = torch.randn_like(query)
+                        result = {
+                            "seq_len": seq_len,
+                            "batch_size": batch_size,
+                            "num_heads": args.num_heads,
+                            "head_dim": head_dim,
+                            "dtype": dtype,
+                            "variant_a": name_a,
+                            "variant_b": name_b,
+                        }
+                        result.update(
+                            check_with_compatibility_handler(
+                                query, key, value, candidate_a, candidate_b
+                            )
+                        )
+                        results.append(result)
+                        torch.cuda.empty_cache()
     else:
         if args.variant_name is None:
-            parser.error("variant_name is required unless --compare-all is used")
+            parser.error(
+                "variant_name is required unless --compare or --compare-all is used"
+            )
 
         candidate_sdpa = create_sdpa_variant(args.variant_name)
 
@@ -253,7 +307,11 @@ def main():
     else:
         print_readable_results(
             results,
-            variant_name=None if args.compare_all else args.variant_name,
+            variant_name=(
+                None
+                if args.compare_all or args.compare is not None
+                else args.variant_name
+            ),
         )
 
 
