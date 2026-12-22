@@ -95,6 +95,7 @@ def flash_attention_v1_triton_kernel(Q_ptr, K_ptr, V_ptr, O_ptr,
                 P_ij.to(V_j.dtype),
                 V_j,
                 out_dtype=tl.float32,
+                input_precision="ieee"
             )
             O_i_new = (
                 tl.where(l_i_new > 0.0, 1.0 / l_i_new, 0.0)[:, None]

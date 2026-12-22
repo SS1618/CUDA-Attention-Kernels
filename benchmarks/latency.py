@@ -1,6 +1,5 @@
 import argparse
 import csv
-import sys
 
 import torch
 
@@ -37,14 +36,81 @@ def parse_dtypes(value):
     return list(dict.fromkeys(dtype_names[name] for name in names))
 
 
+def print_readable_results(results, variant_name=None, compare_all=False):
+    title = "SDPA latency results"
+    if compare_all:
+        title += " - all variants"
+    elif variant_name is not None:
+        title += f" - {variant_name}"
+    print(title)
+
+    for index, result in enumerate(results, start=1):
+        config = (
+            f"B={result['batch_size']}  H={result['num_heads']}  "
+            f"S={result['seq_len']}  D={result['head_dim']}  "
+            f"dtype={str(result['dtype']).replace('torch.', '')}"
+        )
+        print(f"\nTest {index}: {config}")
+        if "variant_name" in result:
+            print(f"  Variant: {result['variant_name']}")
+        status = result.get("status", "ok")
+        print(f"  Status: {status.upper()}")
+        if status == "ok":
+            print(
+                f"  Latency: mean {result['mean_ms']:.4f} ms; "
+                f"median {result['median_ms']:.4f} ms; "
+                f"min {result['min_ms']:.4f} ms; "
+                f"max {result['max_ms']:.4f} ms"
+            )
+        elif result.get("error"):
+            print(f"  Error: {result['error']}")
+
+    completed = sum(result.get("status") == "ok" for result in results)
+    unsupported = sum(result.get("status") == "unsupported" for result in results)
+    variant_count = (
+        len({result["variant_name"] for result in results})
+        if compare_all
+        else 1
+    )
+    print(
+        f"\nSummary: {completed} completed, {unsupported} unsupported "
+        f"({len(results)} total) across {variant_count} variant(s)"
+    )
+
+
+def write_csv_results(results, output_path):
+    fieldnames = list(dict.fromkeys(key for result in results for key in result))
+    if "variant_name" in fieldnames:
+        fieldnames.remove("variant_name")
+        fieldnames.insert(0, "variant_name")
+    with open(output_path, "w", newline="", encoding="utf-8") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+        writer.writeheader()
+        for result in results:
+            row = dict(result)
+            row["dtype"] = str(row["dtype"]).replace("torch.", "")
+            writer.writerow(row)
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Sweep latency for a registered SDPA variant"
+        description="Sweep latency for registered SDPA variants"
+    )
+    parser.add_argument(
+        "--csv",
+        metavar="CSV_FILE",
+        help="Write results as CSV to this file instead of a readable report",
     )
     parser.add_argument(
         "variant_name",
+        nargs="?",
         choices=sorted(SDPA_REGISTRY.keys()),
-        help="Registered SDPA variant to benchmark",
+        help="Registered SDPA variant to benchmark (omit with --compare-all)",
+    )
+    parser.add_argument(
+        "--compare-all",
+        action="store_true",
+        help="Benchmark every registered SDPA variant",
     )
     parser.add_argument(
         "--seq-lens",
@@ -87,36 +153,67 @@ def main():
         parser.error("--num-heads must be positive")
     if args.warmup < 0 or args.iterations <= 0:
         parser.error("--warmup must be non-negative and --iterations must be positive")
-
-    candidate_sdpa = create_sdpa_variant(args.variant_name)
+    if args.compare_all and args.variant_name is not None:
+        parser.error("variant_name cannot be used with --compare-all")
+    if not args.compare_all and args.variant_name is None:
+        parser.error("variant_name is required unless --compare-all is used")
 
     def measure_latency(candidate, query, key, value):
-        return measure_gpu_latency(
-            query,
-            key,
-            value,
-            candidate,
-            num_warmup=args.warmup,
-            num_iters=args.iterations,
-        )
+        try:
+            result = measure_gpu_latency(
+                query,
+                key,
+                value,
+                candidate,
+                num_warmup=args.warmup,
+                num_iters=args.iterations,
+            )
+        except RuntimeError as exc:
+            message = str(exc)
+            lower_message = message.lower()
+            is_unsupported = (
+                "no available kernel" in lower_message
+                or (
+                    "expected scalar type" in lower_message
+                    and "found" in lower_message
+                )
+            )
+            if not is_unsupported:
+                raise
+            return {"status": "unsupported", "error": message}
 
-    results = sweep_sdpa_variant(
-        candidate_sdpa,
-        measure_latency,
-        args.seq_lens,
-        args.batch_sizes,
-        args.head_dims,
-        args.dtypes,
-        args.num_heads,
+        result["status"] = "ok"
+        result["error"] = ""
+        return result
+
+    variant_names = (
+        sorted(SDPA_REGISTRY) if args.compare_all else [args.variant_name]
     )
+    results = []
+    for variant_name in variant_names:
+        candidate_sdpa = create_sdpa_variant(variant_name)
+        variant_results = sweep_sdpa_variant(
+            candidate_sdpa,
+            measure_latency,
+            args.seq_lens,
+            args.batch_sizes,
+            args.head_dims,
+            args.dtypes,
+            args.num_heads,
+        )
+        if args.compare_all:
+            for result in variant_results:
+                result["variant_name"] = variant_name
+        results.extend(variant_results)
 
-    fieldnames = list(dict.fromkeys(key for result in results for key in result))
-    writer = csv.DictWriter(sys.stdout, fieldnames=fieldnames)
-    writer.writeheader()
-    for result in results:
-        row = dict(result)
-        row["dtype"] = str(row["dtype"]).replace("torch.", "")
-        writer.writerow(row)
+    if args.csv:
+        write_csv_results(results, args.csv)
+    else:
+        print_readable_results(
+            results,
+            variant_name=None if args.compare_all else args.variant_name,
+            compare_all=args.compare_all,
+        )
 
 
 if __name__ == "__main__":
