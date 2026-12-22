@@ -1,16 +1,18 @@
 #include "naive_sdpa_kernel.h"
+#include <cfloat>
 
-__global__ void naive_sdpa_kernel(const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V, float* __restrict__ output, float* __restrict__ S_matrix, int batch_size, int seq_len, int num_heads, int head_dim) {
+template <typename scalar_t>
+__global__ void naive_sdpa_kernel(const scalar_t* __restrict__ Q, const scalar_t* __restrict__ K, const scalar_t* __restrict__ V, scalar_t* __restrict__ output, float* __restrict__ S_matrix, int batch_size, int seq_len, int num_heads, int head_dim) {
         int batch_idx = blockIdx.x / num_heads;
         int head_idx = blockIdx.x % num_heads;
         int seq_idx = threadIdx.x;
-        float max_score = -1e9; // Initialize to a very small value for numerical stability
-        float scale = 1.0f / sqrtf((float)head_dim);
+        float max_score = -FLT_MAX;
+        float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
         for(int s = 0; s < seq_len; ++s) {
             float dot_product = 0.0f;
             for(int d = 0; d < head_dim; ++d) {
-                dot_product += Q[(batch_idx * num_heads * seq_len * head_dim) + (head_idx * seq_len * head_dim) + (seq_idx * head_dim) + d] *
-                               K[(batch_idx * num_heads * seq_len * head_dim) + (head_idx * seq_len * head_dim) + (s * head_dim) + d];
+                dot_product += static_cast<float>(Q[(batch_idx * num_heads * seq_len * head_dim) + (head_idx * seq_len * head_dim) + (seq_idx * head_dim) + d]) *
+                               static_cast<float>(K[(batch_idx * num_heads * seq_len * head_dim) + (head_idx * seq_len * head_dim) + (s * head_dim) + d]);
             }
 
             dot_product *= scale;
@@ -32,9 +34,9 @@ __global__ void naive_sdpa_kernel(const float* __restrict__ Q, const float* __re
             float attn_output = 0.0f;
             for(int s = 0; s < seq_len; ++s) {
                 attn_output += S_matrix[(batch_idx * num_heads * seq_len * seq_len) + (head_idx * seq_len * seq_len) + (seq_idx * seq_len) + s] *
-                               V[(batch_idx * num_heads * seq_len * head_dim) + (head_idx * seq_len * head_dim) + (s * head_dim) + d];
+                               static_cast<float>(V[(batch_idx * num_heads * seq_len * head_dim) + (head_idx * seq_len * head_dim) + (s * head_dim) + d]);
             }
-            output[(batch_idx * num_heads * seq_len * head_dim) + (head_idx * seq_len * head_dim) + (seq_idx * head_dim) + d] = attn_output;
+            output[(batch_idx * num_heads * seq_len * head_dim) + (head_idx * seq_len * head_dim) + (seq_idx * head_dim) + d] = static_cast<scalar_t>(attn_output);
         }
 }
 
@@ -43,6 +45,10 @@ at::Tensor naive_sdpa_cuda(at::Tensor Q, at::Tensor K, at::Tensor V) {
     TORCH_CHECK(K.is_cuda(), "K must be a CUDA tensor");
     TORCH_CHECK(V.is_cuda(), "V must be a CUDA tensor");
     TORCH_CHECK(Q.is_contiguous() && K.is_contiguous() && V.is_contiguous(), "Tensors must be contiguous");
+    TORCH_CHECK(Q.scalar_type() == K.scalar_type() && Q.scalar_type() == V.scalar_type(),
+                "Q, K, and V must have the same dtype");
+    TORCH_CHECK(Q.scalar_type() == at::kHalf || Q.scalar_type() == at::kFloat,
+                "Q, K, and V must be float16 or float32");
 
     int batch_size = Q.size(0);
     int num_heads = Q.size(1);
@@ -51,14 +57,16 @@ at::Tensor naive_sdpa_cuda(at::Tensor Q, at::Tensor K, at::Tensor V) {
 
     auto output = at::zeros({batch_size, num_heads, seq_len, head_dim}, Q.options());
 
-    auto S_matrix = at::zeros({batch_size, num_heads, seq_len, seq_len}, Q.options());
+    auto S_matrix = at::zeros({batch_size, num_heads, seq_len, seq_len}, at::dtype(at::kFloat).device(Q.device()));
 
     int threads = seq_len;
     int blocks = batch_size * num_heads;
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
-    naive_sdpa_kernel<<<blocks, threads, 0, stream>>>(Q.data_ptr<float>(), K.data_ptr<float>(), V.data_ptr<float>(), output.data_ptr<float>(), S_matrix.data_ptr<float>(), batch_size, seq_len, num_heads, head_dim);
+    AT_DISPATCH_FLOATING_TYPES_AND_HALF(Q.scalar_type(), "naive_sdpa_cuda", ([&] {
+        naive_sdpa_kernel<scalar_t><<<blocks, threads, 0, stream>>>(Q.data_ptr<scalar_t>(), K.data_ptr<scalar_t>(), V.data_ptr<scalar_t>(), output.data_ptr<scalar_t>(), S_matrix.data_ptr<float>(), batch_size, seq_len, num_heads, head_dim);
+    }));
 
     return output;
 }
